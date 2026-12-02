@@ -4,17 +4,25 @@
   "description": "Lambda function to handle price submissions with DynamoDB storage and make.com webhook",
   "main": "index.js",
   "scripts": {
-    "package": "rm -rf dist && mkdir -p dist && cp -r index.js lock-link.js pay-notify.js front-desk-event.js node_modules dist && cd dist && zip -q -r function.zip .",
-    "test": "node --test test/front-desk-event.js test/pay-notify.js",
+    "build": "esbuild index.js --bundle --platform=node --target=node18 --outfile=dist/index.js",
+    "package": "rm -rf dist && mkdir -p dist && npm run build && cd dist && zip -q -r function.zip index.js",
+    "test": "node --test test/front-desk-event.js test/pay-notify.js test/performance.js",
     "deploy": "npm run package && aws lambda update-function-code --function-name price-submission-handler --zip-file fileb://dist/function.zip",
     "deploy:staging": "npm run package && aws lambda update-function-code --function-name price-submission-handler-staging --zip-file fileb://dist/function.zip"
   },
-  "keywords": ["lambda", "dynamodb", "webhook"],
+  "keywords": [
+    "lambda",
+    "dynamodb",
+    "webhook"
+  ],
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "uuid": "^9.0.0",
     "aws-sdk": "^2.1691.0",
-    "stripe": "^14.0.0"
+    "stripe": "^14.0.0",
+    "uuid": "^9.0.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }
