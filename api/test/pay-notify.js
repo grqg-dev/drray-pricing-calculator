@@ -140,6 +140,24 @@ globalThis.fetch = async (url, opts) => {
 
 const originalLoad = Module._load;
 Module._load = function load(request, parent, isMain) {
+  if (request === 'aws-sdk/clients/dynamodb') {
+    return {
+      DocumentClient: function DocumentClient() {
+        this.put = () => ({
+          promise: async () => {
+            sequence.push('dynamo-put');
+            return {};
+          },
+        });
+        this.update = () => ({
+          promise: async () => {
+            sequence.push('dynamo-update');
+            return {};
+          },
+        });
+      },
+    };
+  }
   if (request === 'aws-sdk') {
     return {
       DynamoDB: {
@@ -232,7 +250,7 @@ const {
   buildFrontDeskPaymentEvent,
   sendPaymentNotification,
 } = require('../pay-notify');
-const { handler } = require('../index');
+const { handler, _test } = require('../index');
 
 const originalLog = console.log;
 const originalError = console.error;
@@ -348,6 +366,7 @@ beforeEach(() => {
   existing.schedules = [];
   existing.search = [];
   idemKeys.length = 0;
+  _test.resetStripeClientForTests();
   resetFrontDeskEventForTests();
   for (const key of Object.keys(behaviors)) delete behaviors[key];
   for (const key of MANAGED_ENV) delete process.env[key];

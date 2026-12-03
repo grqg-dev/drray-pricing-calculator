@@ -1,4 +1,4 @@
-const AWS = require('aws-sdk');
+const DynamoDB = require('aws-sdk/clients/dynamodb');
 const https = require('https');
 const crypto = require('crypto');
 const { v4: uuidv4 } = require('uuid');
@@ -6,7 +6,25 @@ const Stripe = require('stripe');
 const { gateLockedRequest } = require('./lock-link');
 const { isPumbleViaMakeEnabled, sendPaymentNotification } = require('./pay-notify');
 
-const dynamodb = new AWS.DynamoDB.DocumentClient();
+const dynamodb = new DynamoDB.DocumentClient();
+
+let cachedStripeKey = null;
+let cachedStripeClient = null;
+
+function getStripeClient(apiKey) {
+  if (!apiKey) return null;
+  if (cachedStripeClient && cachedStripeKey === apiKey) {
+    return cachedStripeClient;
+  }
+  cachedStripeKey = apiKey;
+  cachedStripeClient = Stripe(apiKey);
+  return cachedStripeClient;
+}
+
+function resetStripeClientForTests() {
+  cachedStripeKey = null;
+  cachedStripeClient = null;
+}
 
 const CORS_HEADERS = {
   'Content-Type': 'application/json',
@@ -88,13 +106,17 @@ exports.handler = async (event) => {
 
     // JRDO-169: refuse a resubmit before anything is written (DynamoDB, Make, Stripe).
     // Matt's call: don't reuse or redirect; tell the patient to contact the office.
-    const idempotencyBase = STRIPE_SECRET_KEY && STRIPE_DEPOSIT_PRODUCT_ID
+    const stripe = STRIPE_SECRET_KEY && STRIPE_DEPOSIT_PRODUCT_ID
+      ? getStripeClient(STRIPE_SECRET_KEY)
+      : null;
+    const idempotencyBase = stripe
       ? submissionIdempotencyBase(payload)
       : null;
+    let matchedStripeCustomer;
     if (idempotencyBase) {
-      let existing;
+      let existingResult;
       try {
-        existing = await findExistingPlan(Stripe(STRIPE_SECRET_KEY), {
+        existingResult = await findExistingPlan(stripe, {
           email: payload.email,
           opportunityId: payload.opportunityId,
         });
@@ -102,10 +124,11 @@ exports.handler = async (event) => {
         console.error('[DEDUPE] Duplicate check failed:', checkError && checkError.message);
         return contactOfficeResponse(responseHeaders, 502, 'payment_flow_error');
       }
-      if (existing) {
-        console.log('[DEDUPE] Blocked duplicate submission; existing', existing.type, existing.id);
+      if (existingResult && existingResult.existing) {
+        console.log('[DEDUPE] Blocked duplicate submission; existing', existingResult.existing.type, existingResult.existing.id);
         return contactOfficeResponse(responseHeaders, 409, 'duplicate_plan');
       }
+      matchedStripeCustomer = existingResult ? existingResult.customer : undefined;
     }
 
     // Generate submission ID
@@ -162,9 +185,10 @@ exports.handler = async (event) => {
     let stripeFutureInvoiceIds = null;
     let stripeFailed = false;
 
-    if (STRIPE_SECRET_KEY && STRIPE_DEPOSIT_PRODUCT_ID) {
+    if (stripe) {
       try {
         const stripeResult = await createStripeInvoice({
+          stripe,
           stripeKey: STRIPE_SECRET_KEY,
           productId: STRIPE_DEPOSIT_PRODUCT_ID,
           name: payload.name,
@@ -175,7 +199,8 @@ exports.handler = async (event) => {
           months: payload.months,
           opportunityId: payload.opportunityId,
           idempotencyBase,
-          submissionId
+          submissionId,
+          existingCustomer: matchedStripeCustomer,
         });
         invoiceUrl = stripeResult.invoiceUrl;
         stripeInvoiceId = stripeResult.invoiceId;
@@ -190,7 +215,7 @@ exports.handler = async (event) => {
           console.log('[SUBSCRIPTION] Starting subscription schedule creation', {
             customerId: stripeResult.customerId, monthlyAmountCents, months: payload.months
           });
-          const schedule = await createSubscriptionSchedule(Stripe(STRIPE_SECRET_KEY), {
+          const schedule = await createSubscriptionSchedule(stripe, {
             customerId: stripeResult.customerId,
             productId: STRIPE_MONTHLY_PRODUCT_ID,
             monthlyAmountCents,
@@ -209,7 +234,7 @@ exports.handler = async (event) => {
         // Create scheduled future invoices for installment option
         if (payload.paymentOption === 'installment' && Array.isArray(payload.installments) && payload.installments.length > 0) {
           try {
-            stripeFutureInvoiceIds = await createScheduledInvoices(Stripe(STRIPE_SECRET_KEY), {
+            stripeFutureInvoiceIds = await createScheduledInvoices(stripe, {
               customerId: stripeResult.customerId,
               productId: STRIPE_DEPOSIT_PRODUCT_ID,
               installments: payload.installments,
@@ -220,26 +245,6 @@ exports.handler = async (event) => {
             console.error('[INSTALLMENT] Scheduled invoice creation failed:', instErr);
           }
         }
-
-        // Update DynamoDB record with Stripe info
-        const updateExpr = stripeFutureInvoiceIds
-          ? 'SET stripeInvoiceId = :sid, stripeInvoiceUrl = :url, subscriptionScheduleId = :ssid, subscriptionId = :subid, stripeFutureInvoiceIds = :fids'
-          : 'SET stripeInvoiceId = :sid, stripeInvoiceUrl = :url, subscriptionScheduleId = :ssid, subscriptionId = :subid';
-        const updateValues = {
-          ':sid': stripeInvoiceId,
-          ':url': invoiceUrl,
-          ':ssid': subscriptionScheduleId,
-          ':subid': subscriptionId
-        };
-        if (stripeFutureInvoiceIds) {
-          updateValues[':fids'] = stripeFutureInvoiceIds;
-        }
-        await dynamodb.update({
-          TableName: DYNAMODB_TABLE,
-          Key: { submissionId },
-          UpdateExpression: updateExpr,
-          ExpressionAttributeValues: updateValues
-        }).promise();
       } catch (stripeError) {
         // DynamoDB + webhook already succeeded; the office still gets the event below,
         // but the patient is told to contact the office (JRDO-169).
@@ -250,10 +255,38 @@ exports.handler = async (event) => {
       console.log('Stripe not configured — skipping invoice creation');
     }
 
+    // Run independent post-Stripe I/O concurrently with isolated error handling:
+    // DynamoDB Stripe-id update (only when Stripe succeeded) + Front Desk notification.
+    const postTasks = [];
+    if (stripe && !stripeFailed) {
+      const updateExpr = stripeFutureInvoiceIds
+        ? 'SET stripeInvoiceId = :sid, stripeInvoiceUrl = :url, subscriptionScheduleId = :ssid, subscriptionId = :subid, stripeFutureInvoiceIds = :fids'
+        : 'SET stripeInvoiceId = :sid, stripeInvoiceUrl = :url, subscriptionScheduleId = :ssid, subscriptionId = :subid';
+      const updateValues = {
+        ':sid': stripeInvoiceId,
+        ':url': invoiceUrl,
+        ':ssid': subscriptionScheduleId,
+        ':subid': subscriptionId
+      };
+      if (stripeFutureInvoiceIds) {
+        updateValues[':fids'] = stripeFutureInvoiceIds;
+      }
+      postTasks.push({
+        kind: 'dynamo',
+        promise: dynamodb.update({
+          TableName: DYNAMODB_TABLE,
+          Key: { submissionId },
+          UpdateExpression: updateExpr,
+          ExpressionAttributeValues: updateValues
+        }).promise(),
+      });
+    }
+
     // Front Desk event after Stripe ids exist (or Stripe was skipped).
-    // sendPaymentNotification does not reject; this catch is a backstop.
-    try {
-      await sendPaymentNotification({
+    // sendPaymentNotification does not reject; allSettled handling below is a backstop.
+    postTasks.push({
+      kind: 'notify',
+      promise: sendPaymentNotification({
         payload,
         submissionId,
         stripeKey: STRIPE_SECRET_KEY,
@@ -265,10 +298,20 @@ exports.handler = async (event) => {
           subscriptionId,
           futureInvoiceIds: stripeFutureInvoiceIds,
         },
-      });
-    } catch (notifyError) {
-      console.error('Payment notification failed:', submissionId);
-    }
+      }),
+    });
+
+    const settled = await Promise.allSettled(postTasks.map((task) => task.promise));
+    settled.forEach((outcome, index) => {
+      if (outcome.status === 'rejected') {
+        if (postTasks[index].kind === 'dynamo') {
+          stripeFailed = true;
+          console.error('Stripe invoice creation failed:', outcome.reason);
+        } else {
+          console.error('Payment notification failed:', submissionId);
+        }
+      }
+    });
 
     if (stripeFailed) {
       return contactOfficeResponse(responseHeaders, 502, 'payment_flow_error', submissionId);
@@ -349,42 +392,85 @@ function isCalculatorSchedule(sched) {
   return (sched.phases || []).some((ph) => ph.metadata && ph.metadata.source === 'drray-pricing-calculator');
 }
 
+const DEDUPE_CUSTOMER_CONCURRENCY = 5;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  }));
+  return results;
+}
+
 /**
  * JRDO-169: find an open/paid calculator deposit invoice or a not-started/active
  * calculator subscription schedule for the same Stripe customer email or opportunity.
- * Returns { type, id } or null. Throws on Stripe errors (caller fails closed).
+ * Returns { existing: { type, id } | null, customer: StripeCustomer | null }.
+ * Throws on Stripe errors (caller fails closed).
  */
 async function findExistingPlan(stripe, { email, opportunityId }) {
   const since = Math.floor(Date.now() / 1000) - DEDUPE_WINDOW_DAYS * 24 * 60 * 60;
   const recent = (pred) => (o) => pred(o) && isRecent(o, since);
-  const customers = await stripe.customers.list({ email, limit: 10 });
-  for (const customer of customers.data || []) {
-    const invoices = await stripe.invoices.list({ customer: customer.id, created: { gte: since }, limit: 50 });
-    const inv = (invoices.data || []).find(recent(isCalculatorInvoice));
-    if (inv) return { type: 'invoice', id: inv.id };
-    const schedules = await stripe.subscriptionSchedules.list({ customer: customer.id, created: { gte: since }, limit: 50 });
-    const sched = (schedules.data || []).find(recent(isCalculatorSchedule));
-    if (sched) return { type: 'schedule', id: sched.id };
-  }
   const opp = typeof opportunityId === 'string' ? opportunityId.trim() : '';
-  if (opp && /^[A-Za-z0-9_-]+$/.test(opp)) {
-    const found = await stripe.invoices.search({
-      query: `metadata['opportunityId']:'${opp}' AND created>=${since}`,
-      limit: 20,
+
+  const oppSearchPromise = opp && /^[A-Za-z0-9_-]+$/.test(opp)
+    ? stripe.invoices.search({
+        query: `metadata['opportunityId']:'${opp}' AND created>=${since}`,
+        limit: 20,
+      })
+    : Promise.resolve(null);
+
+  const customerCheckPromise = stripe.customers.list({ email, limit: 10 }).then(async (customers) => {
+    const list = customers.data || [];
+    const matchedCustomer = list[0] || null;
+    const checks = await mapWithConcurrency(list, DEDUPE_CUSTOMER_CONCURRENCY, async (customer) => {
+      const [invoices, schedules] = await Promise.all([
+        stripe.invoices.list({ customer: customer.id, created: { gte: since }, limit: 50 }),
+        stripe.subscriptionSchedules.list({ customer: customer.id, created: { gte: since }, limit: 50 }),
+      ]);
+      const inv = (invoices.data || []).find(recent(isCalculatorInvoice));
+      if (inv) return { type: 'invoice', id: inv.id };
+      const sched = (schedules.data || []).find(recent(isCalculatorSchedule));
+      if (sched) return { type: 'schedule', id: sched.id };
+      return null;
     });
-    const inv = (found.data || []).find(recent(isCalculatorInvoice));
-    if (inv) return { type: 'invoice', id: inv.id };
+    return {
+      existing: checks.find(Boolean) || null,
+      customer: matchedCustomer,
+    };
+  });
+
+  const [customerResult, oppFound] = await Promise.all([
+    customerCheckPromise,
+    oppSearchPromise,
+  ]);
+
+  if (customerResult.existing) {
+    return { existing: customerResult.existing, customer: customerResult.customer };
   }
-  return null;
+
+  if (oppFound) {
+    const inv = (oppFound.data || []).find(recent(isCalculatorInvoice));
+    if (inv) {
+      return { existing: { type: 'invoice', id: inv.id }, customer: customerResult.customer };
+    }
+  }
+
+  return { existing: null, customer: customerResult.customer };
 }
 
 /**
  * Create a Stripe invoice for the deposit amount
  */
-async function createStripeInvoice({ stripeKey, productId, name, email, deposit, totalPrice, paymentOption, months, opportunityId, idempotencyBase, submissionId }) {
+async function createStripeInvoice({ stripe: providedStripe, stripeKey, productId, name, email, deposit, totalPrice, paymentOption, months, opportunityId, idempotencyBase, submissionId, existingCustomer }) {
   const idem = (step) => (idempotencyBase ? { idempotencyKey: `${idempotencyBase}:${step}` } : undefined);
   const oppMeta = typeof opportunityId === 'string' && opportunityId.trim() ? { opportunityId: opportunityId.trim() } : {};
-  const stripe = Stripe(stripeKey);
+  const stripe = providedStripe || getStripeClient(stripeKey);
 
   // Determine the invoice amount (in cents)
   // For "full" payment, invoice the full amount; for "plan" or "installment", invoice the deposit
@@ -396,11 +482,16 @@ async function createStripeInvoice({ stripeKey, productId, name, email, deposit,
     ? 'Maternity Care — Payment in Full'
     : 'Maternity Care — Initial Deposit';
 
-  // Find or create customer by email
-  const existingCustomers = await stripe.customers.list({ email, limit: 1 });
+  // Reuse matched customer from findExistingPlan when available; only look up if not already checked.
   let customer;
-  if (existingCustomers.data.length > 0) {
-    customer = existingCustomers.data[0];
+  if (existingCustomer !== undefined) {
+    customer = existingCustomer;
+  } else {
+    const existingCustomers = await stripe.customers.list({ email, limit: 1 });
+    customer = existingCustomers.data.length > 0 ? existingCustomers.data[0] : null;
+  }
+
+  if (customer) {
     console.log('Found existing Stripe customer:', customer.id);
     // Update name if it changed
     if (customer.name !== name) {
@@ -533,19 +624,36 @@ async function createSubscriptionSchedule(stripe, { customerId, productId, month
 /**
  * Create draft Stripe invoices with scheduled finalization for custom installment plans.
  * Each invoice finalizes 15 days before due date so payment is due on the selected date.
+ * Uses pending_invoice_items_behavior: 'exclude' + explicit invoice attachment so installments
+ * can be created concurrently without items ever attaching to the wrong invoice.
  */
 async function createScheduledInvoices(stripe, { customerId, productId, installments, submissionId }) {
-  const invoiceIds = [];
-  for (let i = 0; i < installments.length; i++) {
-    const { amount, dueDate } = installments[i];
+  return Promise.all(installments.map(async ({ amount, dueDate }, i) => {
     const amountCents = Math.round(amount * 100);
     // User's selected date = payment due date. Finalize 15 days earlier so they have time to pay.
     const dueDateObj = new Date(dueDate + 'T00:00:00Z');
     dueDateObj.setDate(dueDateObj.getDate() - INSTALLMENT_DAYS_UNTIL_DUE);
     const finalizesAt = Math.floor(dueDateObj.getTime() / 1000);
 
+    const invoice = await stripe.invoices.create({
+      customer: customerId,
+      collection_method: 'send_invoice',
+      days_until_due: INSTALLMENT_DAYS_UNTIL_DUE,
+      auto_advance: true,
+      automatically_finalizes_at: finalizesAt,
+      pending_invoice_items_behavior: 'exclude',
+      metadata: {
+        submissionId,
+        paymentOption: 'installment',
+        installmentIndex: String(i + 1),
+        dueDate,
+        source: 'pricing-calculator',
+      },
+    });
+
     await stripe.invoiceItems.create({
       customer: customerId,
+      invoice: invoice.id,
       price_data: {
         product: productId,
         unit_amount: amountCents,
@@ -560,26 +668,9 @@ async function createScheduledInvoices(stripe, { customerId, productId, installm
       },
     });
 
-    const invoice = await stripe.invoices.create({
-      customer: customerId,
-      collection_method: 'send_invoice',
-      days_until_due: INSTALLMENT_DAYS_UNTIL_DUE,
-      auto_advance: true,
-      automatically_finalizes_at: finalizesAt,
-      pending_invoice_items_behavior: 'include',
-      metadata: {
-        submissionId,
-        paymentOption: 'installment',
-        installmentIndex: String(i + 1),
-        dueDate,
-        source: 'pricing-calculator',
-      },
-    });
-
-    invoiceIds.push(invoice.id);
     console.log('[INSTALLMENT] Draft invoice created:', invoice.id, 'finalizes at', new Date(finalizesAt * 1000).toISOString());
-  }
-  return invoiceIds;
+    return invoice.id;
+  }));
 }
 
 /**
@@ -627,4 +718,14 @@ function callWebhook(url, payload) {
   });
 }
 
-exports._test = { DEDUPE_WINDOW_DAYS, findExistingPlan, submissionIdempotencyBase, CONTACT_OFFICE_MESSAGE };
+exports._test = {
+  DEDUPE_WINDOW_DAYS,
+  DEDUPE_CUSTOMER_CONCURRENCY,
+  findExistingPlan,
+  submissionIdempotencyBase,
+  CONTACT_OFFICE_MESSAGE,
+  getStripeClient,
+  resetStripeClientForTests,
+  createStripeInvoice,
+  createScheduledInvoices,
+};
