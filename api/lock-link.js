@@ -104,7 +104,10 @@ function validateLockedSubmission(payload, secret, now = Date.now()) {
 
   if (verified.depositPaid) {
     if (payload.deposit !== 0) return reject('deposit');
-    if (payload.paymentOption === 'full') return reject('pay-in-full');
+    if (payload.paymentOption === 'full') {
+      if (payload.totalPrice !== verified.maxPrice) return reject('pay-in-full');
+      return { ok: true, locked: true, maxPrice: verified.maxPrice, deposit: 0, depositPaid: true };
+    }
     const remainder = verified.maxPrice;
     if (payload.paymentOption === 'installment') {
       if (!Array.isArray(payload.installments) || payload.installments.length === 0) {

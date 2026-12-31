@@ -93,7 +93,7 @@ export function describeLockState(query, signatureValid) {
       depositPaid: true,
       priceEditable: false,
       depositEditable: false,
-      showPayInFull: false,
+      showPayInFull: true,
       showScheduleCards: true,
     };
   }

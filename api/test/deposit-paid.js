@@ -76,7 +76,7 @@ Module._load = function load(request, parent, isMain) {
             const invoice = {
               id: params.metadata && params.metadata.installmentIndex
                 ? `in_installment_${params.metadata.installmentIndex}`
-                : 'in_deposit',
+                : (params.metadata && params.metadata.paymentOption === 'full' ? 'in_full' : 'in_deposit'),
               params,
             };
             created.invoices.push(invoice);
@@ -223,6 +223,62 @@ describe('deposit already paid locked submissions', () => {
     assert.equal(created.schedules[0].params.phases[0].collection_method, 'send_invoice');
   });
 
+  it('creates exactly one $7,316 invoice and no schedule for deposit-paid pay in full', async () => {
+    const accepted = gateLockedRequest(paidPlan({
+      paymentOption: 'full',
+      deposit: 0,
+      monthlyPayment: 0,
+      months: 0,
+    }), LOCK_SECRET);
+    assert.equal(accepted.type, 'continue');
+    assert.equal(accepted.depositPaid, true);
+
+    const { response, json } = await invoke(paidPlan({
+      paymentOption: 'full',
+      deposit: 0,
+      monthlyPayment: 0,
+      months: 0,
+    }));
+    assert.equal(response.statusCode, 200);
+    assert.equal(json.success, true);
+    assert.equal(json.invoiceUrl, 'https://invoice.example.test/in_full');
+    assert.equal(created.customers.length, 1);
+    assert.equal(created.invoices.length, 1);
+    assert.equal(created.invoices[0].id, 'in_full');
+    assert.equal(created.invoices[0].params.metadata.paymentOption, 'full');
+    assert.equal(created.invoiceItems.length, 1);
+    assert.equal(created.invoiceItems[0].price_data.unit_amount, 731600);
+    assert.equal(created.invoiceItems[0].description, 'Maternity Care — Payment in Full');
+    assert.equal(created.schedules.length, 0);
+    assert.equal(created.prices.length, 0);
+    assert.equal(created.finalized.length, 1);
+    assert.equal(created.sent.length, 1);
+  });
+
+  it('rejects deposit-paid pay in full when the total is wrong', async () => {
+    const rejected = gateLockedRequest(paidPlan({
+      paymentOption: 'full',
+      totalPrice: 7000,
+      deposit: 0,
+      monthlyPayment: 0,
+      months: 0,
+    }), LOCK_SECRET);
+    assert.equal(rejected.type, 'reject');
+    assert.equal(rejected.reason, 'total');
+
+    const { response } = await invoke(paidPlan({
+      paymentOption: 'full',
+      totalPrice: 7000,
+      deposit: 0,
+      monthlyPayment: 0,
+      months: 0,
+    }));
+    assert.equal(response.statusCode, 400);
+    assert.equal(created.customers.length, 0);
+    assert.equal(created.invoices.length, 0);
+    assert.equal(created.schedules.length, 0);
+  });
+
   it('creates one invoice per payment for a non-monthly deposit-paid schedule', async () => {
     const { response, json } = await invoke(paidPlan({
       paymentOption: 'installment',
@@ -298,6 +354,46 @@ describe('deposit already paid locked submissions', () => {
     }));
     assert.equal(response.statusCode, 400);
     assert.equal(created.customers.length, 0);
+    assert.equal(created.invoices.length, 0);
+    assert.equal(created.schedules.length, 0);
+  });
+
+  it('blocks a deposit-paid pay-in-full resubmit when a recent full invoice exists', async () => {
+    mockCustomers = [{ id: 'cus_existing', name: 'Zztest Deposit Paid', email: 'zztest.deposit.paid@example.test' }];
+    mockInvoices = [{
+      id: 'in_full_old',
+      status: 'open',
+      created: Math.floor(Date.now() / 1000),
+      metadata: { source: 'pricing-calculator', paymentOption: 'full' },
+    }];
+    const { response, json } = await invoke(paidPlan({
+      paymentOption: 'full',
+      deposit: 0,
+      monthlyPayment: 0,
+      months: 0,
+    }));
+    assert.equal(response.statusCode, 409);
+    assert.equal(json.code, 'duplicate_plan');
+    assert.equal(created.invoices.length, 0);
+    assert.equal(created.schedules.length, 0);
+  });
+
+  it('blocks deposit-paid pay in full when a recent plan schedule exists', async () => {
+    mockCustomers = [{ id: 'cus_existing', name: 'Zztest Deposit Paid', email: 'zztest.deposit.paid@example.test' }];
+    mockSchedules = [{
+      id: 'sub_sched_old',
+      status: 'not_started',
+      created: Math.floor(Date.now() / 1000),
+      metadata: { source: 'drray-pricing-calculator' },
+    }];
+    const { response, json } = await invoke(paidPlan({
+      paymentOption: 'full',
+      deposit: 0,
+      monthlyPayment: 0,
+      months: 0,
+    }));
+    assert.equal(response.statusCode, 409);
+    assert.equal(json.code, 'duplicate_plan');
     assert.equal(created.invoices.length, 0);
     assert.equal(created.schedules.length, 0);
   });

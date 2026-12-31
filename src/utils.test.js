@@ -879,7 +879,7 @@ describe('locked price links', () => {
       depositPaid: true,
       priceEditable: false,
       depositEditable: false,
-      showPayInFull: false,
+      showPayInFull: true,
       showScheduleCards: true,
     })
     expect(getMaxMonths('true')).toBe(18)
@@ -916,7 +916,19 @@ describe('locked price links', () => {
       deposit: 0,
       paymentOption: 'full',
       lock,
-    }, LOCK_SECRET).reason).toBe('pay-in-full')
+    }, LOCK_SECRET)).toMatchObject({ type: 'continue', locked: true, depositPaid: true })
+    expect(gateLockedRequest({
+      totalPrice: 7000,
+      deposit: 0,
+      paymentOption: 'full',
+      lock,
+    }, LOCK_SECRET).reason).toBe('total')
+    expect(gateLockedRequest({
+      totalPrice: 7316,
+      deposit: 7316,
+      paymentOption: 'full',
+      lock,
+    }, LOCK_SECRET).reason).toBe('deposit')
   })
 
   it('rejects adding or removing depositPaid on a signed link', async () => {

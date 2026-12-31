@@ -190,7 +190,7 @@ exports.handler = async (event) => {
       try {
         const depositPaid = Boolean(payload.lock && payload.lock.depositPaid);
         let customerId;
-        if (depositPaid) {
+        if (depositPaid && payload.paymentOption !== 'full') {
           const customer = await ensureStripeCustomer({
             stripe,
             name: payload.name,
@@ -221,7 +221,11 @@ exports.handler = async (event) => {
           stripeInvoiceId = stripeResult.invoiceId;
           stripeCustomerId = stripeResult.customerId;
           customerId = stripeResult.customerId;
-          console.log('[STRIPE] Deposit invoice created:', stripeInvoiceId, invoiceUrl);
+          console.log(
+            payload.paymentOption === 'full' ? '[STRIPE] Pay-in-full invoice created:' : '[STRIPE] Deposit invoice created:',
+            stripeInvoiceId,
+            invoiceUrl,
+          );
         }
 
         // Collection paths (JRDO-66):

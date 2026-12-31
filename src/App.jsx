@@ -298,6 +298,8 @@ function DoneView({
           <p className={`done-subtitle${isSlidingScale ? ' done-subtitle-returning' : ''}`}>
             {isSlidingScale ? (
               <>We've emailed your invoice to <strong>{patientEmail}</strong>. Payment is due in 7 days. You can pay now if you'd like.</>
+            ) : depositPaid && paymentOption === 'full' ? (
+              <>We've sent an invoice to <strong>{patientEmail}</strong>.</>
             ) : depositPaid ? (
               <>Your payment plan is set up. We'll email invoices to <strong>{patientEmail}</strong>.</>
             ) : paymentOption === 'plan' || paymentOption === 'installment' ? (
@@ -308,7 +310,7 @@ function DoneView({
           </p>
         </div>
 
-        {invoiceUrl && !depositPaid && (
+        {invoiceUrl && (!depositPaid || paymentOption === 'full') && (
           <a
             href={invoiceUrl}
             target="_blank"
@@ -546,8 +548,8 @@ function App() {
 
   // Typical payment; uneven splits differ by $1, and the date list shows exact amounts
   const chosenOption = paymentOption;
-  const activePaymentOption = (depositLocked || depositPaid) && chosenOption === null
-    ? (depositPaid ? 'plan' : (lockQuery.deposit === lockQuery.maxPrice ? 'full' : 'plan'))
+  const activePaymentOption = depositLocked && chosenOption === null
+    ? (lockQuery.deposit === lockQuery.maxPrice ? 'full' : 'plan')
     : chosenOption;
 
   // URL lock is checked once. Production asks the Lambda (secret stays off the page).
@@ -662,7 +664,7 @@ function App() {
       email: patientEmail.trim(),
       totalPrice,
       paymentOption: submissionPaymentOption,
-      deposit: activePaymentOption === 'full' ? totalPrice : deposit,
+      deposit: depositPaid ? 0 : (activePaymentOption === 'full' ? totalPrice : deposit),
       monthlyPayment: activePaymentOption === 'full' || useInstallments ? 0 : monthlyPayment,
       months: activePaymentOption === 'full' ? 0 : (useInstallments ? normalizedInstallments.length : termMonths),
       payoffDate: submissionPayoffDate ? submissionPayoffDate.toISOString() : null,
@@ -791,6 +793,14 @@ function App() {
       {/* Payment Option Selection */}
       {activePaymentOption === null && (
         <section className="section payment-option-section">
+          {depositPaid && (
+            <>
+              <PriceSection {...priceSectionProps} />
+              <div className="deposit-section deposit-locked">
+                <span className="label">Deposit already paid</span>
+              </div>
+            </>
+          )}
           <p className="payment-intro">
             Explore your payment options — nothing happens until you're ready, and we'll confirm everything with you first.
             <br /><br />
@@ -814,6 +824,11 @@ function App() {
       {activePaymentOption === 'full' && (
         <>
           <PriceSection {...priceSectionProps} />
+          {depositPaid && (
+            <div className="deposit-section deposit-locked">
+              <span className="label">Deposit already paid</span>
+            </div>
+          )}
 
           {/* Name & Email Form */}
           <section className="section">
