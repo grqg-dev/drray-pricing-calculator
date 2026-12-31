@@ -119,6 +119,7 @@ exports.handler = async (event) => {
         existingResult = await findExistingPlan(stripe, {
           email: payload.email,
           opportunityId: payload.opportunityId,
+          depositPaid: Boolean(payload.lock && payload.lock.depositPaid),
         });
       } catch (checkError) {
         console.error('[DEDUPE] Duplicate check failed:', checkError && checkError.message);
@@ -187,25 +188,45 @@ exports.handler = async (event) => {
 
     if (stripe) {
       try {
-        const stripeResult = await createStripeInvoice({
-          stripe,
-          stripeKey: STRIPE_SECRET_KEY,
-          productId: STRIPE_DEPOSIT_PRODUCT_ID,
-          name: payload.name,
-          email: payload.email,
-          deposit: payload.deposit,
-          totalPrice: payload.totalPrice,
-          paymentOption: payload.paymentOption,
-          months: payload.months,
-          opportunityId: payload.opportunityId,
-          idempotencyBase,
-          submissionId,
-          existingCustomer: matchedStripeCustomer,
-        });
-        invoiceUrl = stripeResult.invoiceUrl;
-        stripeInvoiceId = stripeResult.invoiceId;
-        stripeCustomerId = stripeResult.customerId;
-        console.log('[STRIPE] Deposit invoice created:', stripeInvoiceId, invoiceUrl);
+        const depositPaid = Boolean(payload.lock && payload.lock.depositPaid);
+        let customerId;
+        if (depositPaid && payload.paymentOption !== 'full') {
+          const customer = await ensureStripeCustomer({
+            stripe,
+            name: payload.name,
+            email: payload.email,
+            idempotencyBase,
+            existingCustomer: matchedStripeCustomer,
+          });
+          customerId = customer.id;
+          stripeCustomerId = customer.id;
+          console.log('[STRIPE] Deposit already paid — skipping deposit invoice');
+        } else {
+          const stripeResult = await createStripeInvoice({
+            stripe,
+            stripeKey: STRIPE_SECRET_KEY,
+            productId: STRIPE_DEPOSIT_PRODUCT_ID,
+            name: payload.name,
+            email: payload.email,
+            deposit: payload.deposit,
+            totalPrice: payload.totalPrice,
+            paymentOption: payload.paymentOption,
+            months: payload.months,
+            opportunityId: payload.opportunityId,
+            idempotencyBase,
+            submissionId,
+            existingCustomer: matchedStripeCustomer,
+          });
+          invoiceUrl = stripeResult.invoiceUrl;
+          stripeInvoiceId = stripeResult.invoiceId;
+          stripeCustomerId = stripeResult.customerId;
+          customerId = stripeResult.customerId;
+          console.log(
+            payload.paymentOption === 'full' ? '[STRIPE] Pay-in-full invoice created:' : '[STRIPE] Deposit invoice created:',
+            stripeInvoiceId,
+            invoiceUrl,
+          );
+        }
 
         // Collection paths (JRDO-66):
         // - paymentOption "plan" → Stripe subscription schedule (equal monthly invoices)
@@ -213,10 +234,10 @@ exports.handler = async (event) => {
         if (payload.paymentOption === 'plan' && payload.months > 0 && payload.monthlyPayment > 0) {
           const monthlyAmountCents = Math.round(payload.monthlyPayment * 100);
           console.log('[SUBSCRIPTION] Starting subscription schedule creation', {
-            customerId: stripeResult.customerId, monthlyAmountCents, months: payload.months
+            customerId, monthlyAmountCents, months: payload.months
           });
           const schedule = await createSubscriptionSchedule(stripe, {
-            customerId: stripeResult.customerId,
+            customerId,
             productId: STRIPE_MONTHLY_PRODUCT_ID,
             monthlyAmountCents,
             months: payload.months,
@@ -235,7 +256,7 @@ exports.handler = async (event) => {
         if (payload.paymentOption === 'installment' && Array.isArray(payload.installments) && payload.installments.length > 0) {
           try {
             stripeFutureInvoiceIds = await createScheduledInvoices(stripe, {
-              customerId: stripeResult.customerId,
+              customerId,
               productId: STRIPE_DEPOSIT_PRODUCT_ID,
               installments: payload.installments,
               submissionId,
@@ -386,6 +407,13 @@ function isCalculatorInvoice(inv) {
     && !inv.metadata.installmentIndex;
 }
 
+function isCalculatorInstallmentInvoice(inv) {
+  if (!inv || !inv.metadata || inv.metadata.source !== 'pricing-calculator' || !inv.metadata.installmentIndex) {
+    return false;
+  }
+  return inv.status === 'draft' || OPEN_OR_PAID.has(inv.status);
+}
+
 function isCalculatorSchedule(sched) {
   if (!sched || !LIVE_SCHEDULE.has(sched.status)) return false;
   if (sched.metadata && sched.metadata.source === 'drray-pricing-calculator') return true;
@@ -413,7 +441,7 @@ async function mapWithConcurrency(items, concurrency, fn) {
  * Returns { existing: { type, id } | null, customer: StripeCustomer | null }.
  * Throws on Stripe errors (caller fails closed).
  */
-async function findExistingPlan(stripe, { email, opportunityId }) {
+async function findExistingPlan(stripe, { email, opportunityId, depositPaid = false }) {
   const since = Math.floor(Date.now() / 1000) - DEDUPE_WINDOW_DAYS * 24 * 60 * 60;
   const recent = (pred) => (o) => pred(o) && isRecent(o, since);
   const opp = typeof opportunityId === 'string' ? opportunityId.trim() : '';
@@ -435,6 +463,10 @@ async function findExistingPlan(stripe, { email, opportunityId }) {
       ]);
       const inv = (invoices.data || []).find(recent(isCalculatorInvoice));
       if (inv) return { type: 'invoice', id: inv.id };
+      if (depositPaid) {
+        const installmentInv = (invoices.data || []).find(recent(isCalculatorInstallmentInvoice));
+        if (installmentInv) return { type: 'invoice', id: installmentInv.id };
+      }
       const sched = (schedules.data || []).find(recent(isCalculatorSchedule));
       if (sched) return { type: 'schedule', id: sched.id };
       return null;
@@ -459,28 +491,19 @@ async function findExistingPlan(stripe, { email, opportunityId }) {
     if (inv) {
       return { existing: { type: 'invoice', id: inv.id }, customer: customerResult.customer };
     }
+    if (depositPaid) {
+      const installmentInv = (oppFound.data || []).find(recent(isCalculatorInstallmentInvoice));
+      if (installmentInv) {
+        return { existing: { type: 'invoice', id: installmentInv.id }, customer: customerResult.customer };
+      }
+    }
   }
 
   return { existing: null, customer: customerResult.customer };
 }
 
-/**
- * Create a Stripe invoice for the deposit amount
- */
-async function createStripeInvoice({ stripe: providedStripe, stripeKey, productId, name, email, deposit, totalPrice, paymentOption, months, opportunityId, idempotencyBase, submissionId, existingCustomer }) {
+async function ensureStripeCustomer({ stripe, name, email, idempotencyBase, existingCustomer }) {
   const idem = (step) => (idempotencyBase ? { idempotencyKey: `${idempotencyBase}:${step}` } : undefined);
-  const oppMeta = typeof opportunityId === 'string' && opportunityId.trim() ? { opportunityId: opportunityId.trim() } : {};
-  const stripe = providedStripe || getStripeClient(stripeKey);
-
-  // Determine the invoice amount (in cents)
-  // For "full" payment, invoice the full amount; for "plan" or "installment", invoice the deposit
-  const invoiceAmountDollars = paymentOption === 'full' ? totalPrice : deposit;
-  const invoiceAmountCents = Math.round(invoiceAmountDollars * 100);
-
-  // Build description
-  const description = paymentOption === 'full'
-    ? 'Maternity Care — Payment in Full'
-    : 'Maternity Care — Initial Deposit';
 
   // Reuse matched customer from findExistingPlan when available; only look up if not already checked.
   let customer;
@@ -501,6 +524,34 @@ async function createStripeInvoice({ stripe: providedStripe, stripeKey, productI
     customer = await stripe.customers.create({ name, email }, idem('customer'));
     console.log('Created new Stripe customer:', customer.id);
   }
+  return customer;
+}
+
+/**
+ * Create a Stripe invoice for the deposit amount
+ */
+async function createStripeInvoice({ stripe: providedStripe, stripeKey, productId, name, email, deposit, totalPrice, paymentOption, months, opportunityId, idempotencyBase, submissionId, existingCustomer }) {
+  const idem = (step) => (idempotencyBase ? { idempotencyKey: `${idempotencyBase}:${step}` } : undefined);
+  const oppMeta = typeof opportunityId === 'string' && opportunityId.trim() ? { opportunityId: opportunityId.trim() } : {};
+  const stripe = providedStripe || getStripeClient(stripeKey);
+
+  // Determine the invoice amount (in cents)
+  // For "full" payment, invoice the full amount; for "plan" or "installment", invoice the deposit
+  const invoiceAmountDollars = paymentOption === 'full' ? totalPrice : deposit;
+  const invoiceAmountCents = Math.round(invoiceAmountDollars * 100);
+
+  // Build description
+  const description = paymentOption === 'full'
+    ? 'Maternity Care — Payment in Full'
+    : 'Maternity Care — Initial Deposit';
+
+  const customer = await ensureStripeCustomer({
+    stripe,
+    name,
+    email,
+    idempotencyBase,
+    existingCustomer,
+  });
 
   // Create invoice item (attached to the customer, will be picked up by the next invoice)
   await stripe.invoiceItems.create({

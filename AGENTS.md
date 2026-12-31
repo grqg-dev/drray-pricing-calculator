@@ -120,25 +120,27 @@ All pure business logic in `src/utils.js` is tested (36 tests):
 - **`preview=done`** — Show success screen with sample data
 - **`deposit=3000`** — With `lock=1` and `sig`, the agreed deposit in whole dollars. Omit it to lock only the total.
 - **`lock=1`** — Lock the total, and the deposit when `deposit` is present. Requires a valid `sig`
+- **`depositPaid=1`** — Deposit already paid. The locked total is the remaining balance. Nothing is due up front. Requires a valid `sig`
 - **`exp`** — Optional unix expiry, included in the signature
-- **`sig`** — HMAC-SHA256 of `v1|maxPrice|deposit|exp` when the deposit is locked, or `v2|maxPrice||exp` when the patient chooses it, base64url
+- **`sig`** — HMAC-SHA256 of `v1|maxPrice|deposit|exp` when the deposit is locked, `v2|maxPrice||exp` when the patient chooses it, or `v3|maxPrice|paid|exp` when the deposit is already paid, base64url
 
-`dueDate` and `extended` can be added to a locked link and are not signed. Links without `lock=1` behave as before: `deposit`, `exp`, and `sig` are ignored.
+`dueDate` and `extended` can be added to a locked link and are not signed. Links without `lock=1` behave as before: `deposit`, `depositPaid`, `exp`, and `sig` are ignored.
 
 ### Locked patient links
 
-Staff mint a link from [the payment link page](https://payment-calculator.drjuliaray.com/staff/payment-link.html) (also linked on the services dashboard). Enter the total and deposit, then copy the link and send it to the patient yourself. Check "Let the patient choose the deposit" to lock only the total; the patient then picks 10%, 25%, 50%, or a custom amount. The page does not text or email anyone. The patient opens it, picks how to pay the rest, and the deposit invoice goes to the email they enter.
+Staff mint a link from [the payment link page](https://payment-calculator.drjuliaray.com/staff/payment-link.html) (also linked on the services dashboard). Enter the total and deposit, then copy the link and send it to the patient yourself. Check "Let the patient choose the deposit" to lock only the total; the patient then picks 10%, 25%, 50%, or a custom amount. Check "Deposit already paid" when the deposit was collected separately: enter the remaining balance as the total, and the patient pays that balance in full or picks a payment schedule. The page does not text or email anyone. The patient opens it, picks how to pay the rest, and the deposit invoice goes to the email they enter unless the deposit is already paid.
 
 The same link can be minted from the shell. The secret never goes in the page bundle:
 
 ```bash
 PRICE_LOCK_SECRET=... node scripts/generate-locked-price-link.js --total 6000 --deposit 3000
 PRICE_LOCK_SECRET=... node scripts/generate-locked-price-link.js --total 6000 --deposit 3000 --due-date 2026-08-01 --extended 12 --days 30
+PRICE_LOCK_SECRET=... node scripts/generate-locked-price-link.js --total 7316 --deposit-paid --extended true
 ```
 
-When the deposit is locked, the page shows the total and deposit read-only, hides "Pay in full" unless the deposit is the whole total, and shows the schedule cards when the deposit is at least 50%. When the deposit is open, the total stays read-only and the deposit controls match the open calculator. A bad signature shows an error instead of the open calculator.
+When the deposit is locked, the page shows the total and deposit read-only, hides "Pay in full" unless the deposit is the whole total, and shows the schedule cards when the deposit is at least 50%. When the deposit is open, the total stays read-only and the deposit controls match the open calculator. When `depositPaid=1`, the total stays read-only, the page shows "Deposit already paid", and the patient can pay the locked amount in full or pick a schedule. A bad signature shows an error instead of the open calculator.
 
-The Lambda checks `lock` before DynamoDB, Make, or Stripe. `action: "verifyLock"` only reports `{ valid: true|false }`. A submission whose total doesn't match the signature returns 400 and creates nothing. A locked deposit must match too. An open deposit must be a whole-dollar amount from $1 through the total, and the remainder must still add up. Unsigned submissions are unchanged.
+The Lambda checks `lock` before DynamoDB, Make, or Stripe. `action: "verifyLock"` only reports `{ valid: true|false }`. A submission whose total doesn't match the signature returns 400 and creates nothing. A locked deposit must match too. An open deposit must be a whole-dollar amount from $1 through the total, and the remainder must still add up. A deposit-already-paid submission must send deposit `0`. Pay in full creates one invoice for the locked total. A plan skips the deposit invoice and bills only the remaining balance. Unsigned submissions are unchanged.
 
 Set `PRICE_LOCK_SECRET` on `price-submission-handler` before using locked links in production. Leave `VITE_PRICE_LOCK_SECRET` unset on Amplify so the secret stays on the Lambda. Deploy the Lambda before the page that calls `verifyLock`. Do not deploy either to production without Matt's confirmation.
 

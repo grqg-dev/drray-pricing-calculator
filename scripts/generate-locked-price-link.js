@@ -4,6 +4,7 @@
  *
  *   PRICE_LOCK_SECRET=... node scripts/generate-locked-price-link.js --total 6000 --deposit 3000
  *   node scripts/generate-locked-price-link.js --total 6000 --open-deposit
+ *   node scripts/generate-locked-price-link.js --total 7316 --deposit-paid --extended true
  *   node scripts/generate-locked-price-link.js --total 6000 --deposit 3000 --due-date 2026-08-01 --extended 12 --days 30
  *
  * The secret is PRICE_LOCK_SECRET, or the price-submission-handler Lambda env var of the same name.
@@ -42,11 +43,12 @@ function usage() {
   console.log(`Usage:
   node scripts/generate-locked-price-link.js --total 6000 --deposit 3000
   node scripts/generate-locked-price-link.js --total 6000 --open-deposit
+  node scripts/generate-locked-price-link.js --total 7316 --deposit-paid --extended true
   node scripts/generate-locked-price-link.js --total 6000 --deposit 3000 --due-date 2026-08-01 --extended 12
   node scripts/generate-locked-price-link.js --total 6000 --deposit 3000 --days 30
 
 Requires PRICE_LOCK_SECRET (env, or price-submission-handler Lambda).
-Optional: --open-deposit, --app-url, --due-date YYYY-MM-DD, --extended 3|6|12|true, --days N`);
+Optional: --open-deposit, --deposit-paid, --app-url, --due-date YYYY-MM-DD, --extended 3|6|12|true, --days N`);
 }
 
 function main() {
@@ -57,6 +59,7 @@ function main() {
   }
 
   const total = Number(readFlag(args, '--total'));
+  const depositPaid = args.includes('--deposit-paid');
   const depositOpen = args.includes('--open-deposit');
   const deposit = Number(readFlag(args, '--deposit'));
   const dueDate = readFlag(args, '--due-date');
@@ -68,7 +71,15 @@ function main() {
     console.error('Error: --total must be a whole dollar amount greater than 0');
     process.exit(1);
   }
-  if (!depositOpen && (!Number.isInteger(deposit) || deposit <= 0 || deposit > total)) {
+  if (depositPaid && depositOpen) {
+    console.error('Error: use either --deposit-paid or --open-deposit');
+    process.exit(1);
+  }
+  if (depositPaid && args.includes('--deposit')) {
+    console.error('Error: --deposit-paid links do not take --deposit');
+    process.exit(1);
+  }
+  if (!depositPaid && !depositOpen && (!Number.isInteger(deposit) || deposit <= 0 || deposit > total)) {
     console.error('Error: --deposit must be a whole dollar amount from 1 through the total');
     process.exit(1);
   }
@@ -100,8 +111,9 @@ function main() {
   const url = buildLockedUrl({
     appUrl,
     maxPrice: total,
-    deposit: depositOpen ? null : deposit,
+    deposit: depositPaid || depositOpen ? null : deposit,
     depositOpen,
+    depositPaid,
     exp,
     dueDate: dueDate || undefined,
     extended: extended || undefined,
@@ -109,7 +121,7 @@ function main() {
   });
 
   console.log(`Total: $${total.toLocaleString('en-US')}`);
-  console.log(depositOpen ? 'Deposit: patient chooses' : `Deposit: $${deposit.toLocaleString('en-US')}`);
+  console.log(depositPaid ? 'Deposit: already paid' : depositOpen ? 'Deposit: patient chooses' : `Deposit: $${deposit.toLocaleString('en-US')}`);
   console.log(exp ? `Expires: ${new Date(exp * 1000).toISOString()}` : 'Expires: never');
   console.log(url);
 }

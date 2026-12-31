@@ -6,8 +6,9 @@ const PUBLIC_LOCK_ERROR = 'This payment link is not valid';
  * Signed field string. dueDate and extended are intentionally omitted.
  * Locked deposit: v1|<maxPrice>|<deposit>|<exp or empty>
  * Patient picks the deposit: v2|<maxPrice>||<exp or empty>
+ * Deposit already paid: v3|<maxPrice>|paid|<exp or empty>
  */
-function canonicalLockMessage({ maxPrice, deposit, exp, depositOpen = false }) {
+function canonicalLockMessage({ maxPrice, deposit, exp, depositOpen = false, depositPaid = false }) {
   if (!Number.isInteger(maxPrice) || maxPrice <= 0) {
     throw new Error('invalid maxPrice');
   }
@@ -15,6 +16,11 @@ function canonicalLockMessage({ maxPrice, deposit, exp, depositOpen = false }) {
   if (exp != null && exp !== '') {
     if (!Number.isInteger(exp) || exp <= 0) throw new Error('invalid exp');
     expPart = String(exp);
+  }
+  if (depositPaid) {
+    if (depositOpen) throw new Error('invalid deposit');
+    if (deposit != null && deposit !== '' && deposit !== 0) throw new Error('invalid deposit');
+    return `v3|${maxPrice}|paid|${expPart}`;
   }
   if (depositOpen) return `v2|${maxPrice}||${expPart}`;
   if (!Number.isInteger(deposit) || deposit <= 0 || deposit > maxPrice) {
@@ -36,17 +42,25 @@ function signaturesMatch(expected, actual) {
 }
 
 function lockAmounts(fields) {
-  const depositOpen = fields.depositOpen === true;
+  const depositPaid = fields.depositPaid === true;
+  const depositOpen = !depositPaid && fields.depositOpen === true;
   return {
     maxPrice: fields.maxPrice,
-    deposit: depositOpen ? null : fields.deposit,
+    deposit: depositPaid ? 0 : (depositOpen ? null : fields.deposit),
     depositOpen,
+    depositPaid,
     exp: fields.exp ?? null,
   };
 }
 
 function verifyLockSignature(fields, secret, now = Date.now()) {
   if (!secret || !fields) return { ok: false, reason: 'config', error: PUBLIC_LOCK_ERROR };
+  if (fields.depositPaid === true) {
+    if (fields.depositOpen === true) return { ok: false, reason: 'params', error: PUBLIC_LOCK_ERROR };
+    if (fields.deposit != null && fields.deposit !== '' && fields.deposit !== 0) {
+      return { ok: false, reason: 'params', error: PUBLIC_LOCK_ERROR };
+    }
+  }
   const amounts = lockAmounts(fields);
   let expected;
   try {
@@ -88,6 +102,29 @@ function validateLockedSubmission(payload, secret, now = Date.now()) {
 
   if (payload.totalPrice !== verified.maxPrice) return reject('total');
 
+  if (verified.depositPaid) {
+    if (payload.deposit !== 0) return reject('deposit');
+    if (payload.paymentOption === 'full') {
+      if (payload.totalPrice !== verified.maxPrice) return reject('pay-in-full');
+      return { ok: true, locked: true, maxPrice: verified.maxPrice, deposit: 0, depositPaid: true };
+    }
+    const remainder = verified.maxPrice;
+    if (payload.paymentOption === 'installment') {
+      if (!Array.isArray(payload.installments) || payload.installments.length === 0) {
+        return reject('schedule');
+      }
+      const sum = payload.installments.reduce((total, row) => total + Number(row.amount), 0);
+      if (sum !== remainder) return reject('remainder');
+    } else if (payload.paymentOption === 'plan') {
+      if (!remainderMatchesPlan(remainder, payload.months, payload.monthlyPayment)) {
+        return reject('remainder');
+      }
+    } else {
+      return reject('option');
+    }
+    return { ok: true, locked: true, maxPrice: verified.maxPrice, deposit: 0, depositPaid: true };
+  }
+
   const deposit = verified.depositOpen ? payload.deposit : verified.deposit;
   if (verified.depositOpen) {
     if (!Number.isInteger(deposit) || deposit <= 0 || deposit > verified.maxPrice) {
@@ -128,8 +165,15 @@ const ALLOWED_EXTENDED = new Set(['3', '6', '12', 'true']);
 function signLockedLink(payload, secret, now = Date.now()) {
   if (!secret) return { ok: false, status: 500, error: 'Link signing is not configured' };
   const maxPrice = Number(payload && payload.maxPrice);
+  const depositPaid = Boolean(payload && payload.depositPaid);
   const depositOpen = Boolean(payload && payload.depositOpen);
-  const deposit = depositOpen ? null : Number(payload && payload.deposit);
+  if (depositPaid && depositOpen) {
+    return { ok: false, status: 400, error: 'Choose one deposit option' };
+  }
+  if (depositPaid && payload && payload.deposit != null && payload.deposit !== '') {
+    return { ok: false, status: 400, error: 'Deposit already paid links do not take a deposit amount' };
+  }
+  const deposit = depositPaid || depositOpen ? null : Number(payload && payload.deposit);
   let exp = null;
   if (payload && payload.days != null && payload.days !== '' && Number(payload.days) !== 0) {
     const days = Number(payload.days);
@@ -152,6 +196,7 @@ function signLockedLink(payload, secret, now = Date.now()) {
       maxPrice,
       deposit,
       depositOpen,
+      depositPaid,
       exp,
       dueDate,
       extended,
@@ -162,7 +207,7 @@ function signLockedLink(payload, secret, now = Date.now()) {
     return {
       ok: false,
       status: 400,
-      error: depositOpen
+      error: depositPaid || depositOpen
         ? 'Enter a total greater than 0'
         : 'Enter a total and a deposit that does not exceed it',
     };
@@ -188,14 +233,19 @@ function gateLockedRequest(payload, secret, now = Date.now()) {
       body: { error: check.error },
     };
   }
-  return { type: 'continue', locked: check.locked === true };
+  return {
+    type: 'continue',
+    locked: check.locked === true,
+    ...(check.depositPaid === true ? { depositPaid: true } : {}),
+  };
 }
 
-function buildLockedUrl({ appUrl, maxPrice, deposit, depositOpen = false, exp = null, dueDate, extended, secret }) {
-  const sig = signLock({ maxPrice, deposit, depositOpen, exp }, secret);
+function buildLockedUrl({ appUrl, maxPrice, deposit, depositOpen = false, depositPaid = false, exp = null, dueDate, extended, secret }) {
+  const sig = signLock({ maxPrice, deposit, depositOpen, depositPaid, exp }, secret);
   const params = new URLSearchParams();
   params.set('maxPrice', String(maxPrice));
-  if (!depositOpen) params.set('deposit', String(deposit));
+  if (depositPaid) params.set('depositPaid', '1');
+  else if (!depositOpen) params.set('deposit', String(deposit));
   params.set('lock', '1');
   if (exp) params.set('exp', String(exp));
   if (dueDate) params.set('dueDate', dueDate);

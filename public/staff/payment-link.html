@@ -106,13 +106,17 @@
 <body>
   <main>
     <h1>Payment link</h1>
-    <p class="lede">Create a link with the total already set. The deposit stays locked unless you let the patient choose it. Send that link yourself. This page does not text or email anyone.</p>
+    <p class="lede">Create a link with the total already set. The deposit stays locked unless you let the patient choose it, or mark it already paid. Send that link yourself. This page does not text or email anyone.</p>
     <form id="form">
       <label for="total">Total</label>
       <input id="total" name="total" type="number" inputmode="numeric" min="1" step="1" value="6000" required>
       <label class="check" for="unlock-deposit">
         <input id="unlock-deposit" name="unlock-deposit" type="checkbox">
         Let the patient choose the deposit
+      </label>
+      <label class="check" for="deposit-paid">
+        <input id="deposit-paid" name="deposit-paid" type="checkbox">
+        Deposit already paid
       </label>
       <div id="deposit-fields">
         <label for="deposit">Deposit</label>
@@ -126,6 +130,7 @@
         <p class="hint">Custom dates show up for the patient when the deposit is at least half the total.</p>
       </div>
       <p class="hint" id="open-hint" hidden>The patient picks 10%, 25%, 50%, or their own amount, the same as the open calculator. The total stays fixed. Custom dates show up if they put down at least half.</p>
+      <p class="hint" id="paid-hint" hidden>The total is the remaining balance. The patient picks how to pay it. Nothing is due up front.</p>
       <label for="due">Due date, if you want it on the page</label>
       <input id="due" name="due" type="date">
       <label for="term">How long they can take to pay the rest</label>
@@ -159,20 +164,29 @@
     const totalInput = document.getElementById('total');
     const depositInput = document.getElementById('deposit');
     const unlockDeposit = document.getElementById('unlock-deposit');
+    const depositPaid = document.getElementById('deposit-paid');
     const depositFields = document.getElementById('deposit-fields');
     const openHint = document.getElementById('open-hint');
+    const paidHint = document.getElementById('paid-hint');
     const errorEl = document.getElementById('error');
     const result = document.getElementById('result');
     const urlBox = document.getElementById('url');
     const createBtn = document.getElementById('create');
 
     function syncDepositChoice() {
-      const open = unlockDeposit.checked;
-      depositFields.hidden = open;
+      const paid = depositPaid.checked;
+      const open = unlockDeposit.checked && !paid;
+      if (paid) unlockDeposit.checked = false;
+      depositFields.hidden = open || paid;
       openHint.hidden = !open;
-      depositInput.required = !open;
+      paidHint.hidden = !paid;
+      depositInput.required = !open && !paid;
     }
-    unlockDeposit.addEventListener('change', syncDepositChoice);
+    unlockDeposit.addEventListener('change', () => {
+      if (unlockDeposit.checked) depositPaid.checked = false;
+      syncDepositChoice();
+    });
+    depositPaid.addEventListener('change', syncDepositChoice);
 
     document.querySelectorAll('[data-percent]').forEach((button) => {
       button.addEventListener('click', () => {
@@ -186,11 +200,12 @@
       event.preventDefault();
       errorEl.hidden = true;
       createBtn.disabled = true;
-      const depositOpen = unlockDeposit.checked;
+      const paid = depositPaid.checked;
+      const depositOpen = unlockDeposit.checked && !paid;
       const body = {
         action: 'signLock',
         maxPrice: Number(totalInput.value),
-        ...(depositOpen ? { depositOpen: true } : { deposit: Number(depositInput.value) }),
+        ...(paid ? { depositPaid: true } : depositOpen ? { depositOpen: true } : { deposit: Number(depositInput.value) }),
       };
       const due = document.getElementById('due').value;
       const term = document.getElementById('term').value;
@@ -209,7 +224,9 @@
           throw new Error(data.error || 'Could not create the link');
         }
         urlBox.value = data.url;
-        document.getElementById('result-hint').textContent = depositOpen
+        document.getElementById('result-hint').textContent = paid
+          ? 'The patient picks how to pay the remaining balance. Nothing is due up front.'
+          : depositOpen
           ? 'The patient chooses the deposit, then how to pay the rest. When they submit, the deposit invoice is emailed to the address they enter.'
           : 'The patient picks monthly, every 2 months, every 3 months, or their own dates. When they submit, the deposit invoice is emailed to the address they enter.';
         result.hidden = false;

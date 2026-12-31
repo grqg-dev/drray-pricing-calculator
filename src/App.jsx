@@ -177,6 +177,7 @@ function CustomScheduleEditor({
   scheduleValidation,
   onEvenSplit,
   onBackToEqual,
+  depositPaid = false,
 }) {
   // Invoices go out 15 days before each due date, so nothing can be due sooner
   const minDate = toDateInputValue(getEarliestPaymentDate());
@@ -214,7 +215,9 @@ function CustomScheduleEditor({
         </button>
       </div>
       <p className="custom-schedule-hint">
-        These payments cover what's left after your deposit. We'll email you each invoice 15 days before it's due.
+        {depositPaid
+          ? "We'll email you each invoice 15 days before it's due."
+          : "These payments cover what's left after your deposit. We'll email you each invoice 15 days before it's due."}
       </p>
       <div className="custom-schedule-rows">
         {installments.map((row, index) => (
@@ -277,6 +280,7 @@ function DoneView({
   totalPrice,
   isSlidingScale,
   installments,
+  depositPaid = false,
 }) {
   const firstInvoiceDate = getFirstInvoiceDate();
   const sortedInstallments = installments
@@ -294,6 +298,10 @@ function DoneView({
           <p className={`done-subtitle${isSlidingScale ? ' done-subtitle-returning' : ''}`}>
             {isSlidingScale ? (
               <>We've emailed your invoice to <strong>{patientEmail}</strong>. Payment is due in 7 days. You can pay now if you'd like.</>
+            ) : depositPaid && paymentOption === 'full' ? (
+              <>We've sent an invoice to <strong>{patientEmail}</strong>.</>
+            ) : depositPaid ? (
+              <>Your payment plan is set up. We'll email invoices to <strong>{patientEmail}</strong>.</>
             ) : paymentOption === 'plan' || paymentOption === 'installment' ? (
               <>Your deposit invoice has been sent to <strong>{patientEmail}</strong>.</>
             ) : (
@@ -302,7 +310,7 @@ function DoneView({
           </p>
         </div>
 
-        {invoiceUrl && (
+        {invoiceUrl && (!depositPaid || paymentOption === 'full') && (
           <a
             href={invoiceUrl}
             target="_blank"
@@ -315,13 +323,15 @@ function DoneView({
 
         {paymentOption === 'installment' && sortedInstallments.length > 0 && (
           <div className="done-timeline">
-            <div className="done-timeline-item done-timeline-now">
-              <div className="done-timeline-dot"></div>
-              <div className="done-timeline-content">
-                <span className="done-timeline-label">Now</span>
-                <span className="done-timeline-detail">Deposit invoice for {formatCurrency(deposit)}</span>
+            {!depositPaid && (
+              <div className="done-timeline-item done-timeline-now">
+                <div className="done-timeline-dot"></div>
+                <div className="done-timeline-content">
+                  <span className="done-timeline-label">Now</span>
+                  <span className="done-timeline-detail">Deposit invoice for {formatCurrency(deposit)}</span>
+                </div>
               </div>
-            </div>
+            )}
             {sortedInstallments.map((row, index) => (
               <div
                 key={`${row.dueDate}-${index}`}
@@ -339,13 +349,15 @@ function DoneView({
 
         {paymentOption === 'plan' && (
           <div className="done-timeline">
-            <div className="done-timeline-item done-timeline-now">
-              <div className="done-timeline-dot"></div>
-              <div className="done-timeline-content">
-                <span className="done-timeline-label">Now</span>
-                <span className="done-timeline-detail">Deposit invoice for {formatCurrency(deposit)}</span>
+            {!depositPaid && (
+              <div className="done-timeline-item done-timeline-now">
+                <div className="done-timeline-dot"></div>
+                <div className="done-timeline-content">
+                  <span className="done-timeline-label">Now</span>
+                  <span className="done-timeline-detail">Deposit invoice for {formatCurrency(deposit)}</span>
+                </div>
               </div>
-            </div>
+            )}
             <div className="done-timeline-item">
               <div className="done-timeline-dot"></div>
               <div className="done-timeline-content">
@@ -457,17 +469,20 @@ function App() {
   // Derived values
   const priceLocked = lockStatus === 'locked';
   const lockView = describeLockState(lockQuery, priceLocked);
-  const depositLocked = priceLocked && !lockView.depositEditable;
+  const depositPaid = priceLocked && lockView.depositPaid === true;
+  const depositLocked = priceLocked && !lockView.depositEditable && !depositPaid;
   const effectiveSliding = isSlidingScale && !priceLocked;
   const totalPrice = priceLocked ? lockQuery.maxPrice : (isSlidingScale ? selectedPrice : FIXED_PRICE);
   const payoffDate = getPayoffDate(termMonths);
   const minDepositAmount = calculateMinDeposit(totalPrice, effectiveSliding);
-  const deposit = depositLocked
-    ? lockQuery.deposit
-    : calculateDeposit({ customDeposit, minDepositAmount, totalPrice, depositPercent });
+  const deposit = depositPaid
+    ? 0
+    : depositLocked
+      ? lockQuery.deposit
+      : calculateDeposit({ customDeposit, minDepositAmount, totalPrice, depositPercent });
   const remainder = totalPrice - deposit;
   const monthlyPayment = remainder / termMonths;
-  const canUseCustomSchedule = qualifiesForCustomSchedule(deposit, totalPrice);
+  const canUseCustomSchedule = depositPaid || qualifiesForCustomSchedule(deposit, totalPrice);
   const useCustomSchedule = scheduleMode === 'custom' && canUseCustomSchedule;
   // Equal payments every 2+ months go out as one invoice per payment, like custom dates.
   // Monthly stays a Stripe subscription.
@@ -493,9 +508,9 @@ function App() {
   const monthlyWarnings = getWarnings({
     customDeposit, minDepositAmount, deposit, totalPrice, isSlidingScale, monthlyPayment, dueDate, payoffDate,
   });
-  const depositBelowMin = depositLocked ? false : monthlyWarnings.depositBelowMin;
-  const depositBelowPercent = depositLocked ? false : monthlyWarnings.depositBelowPercent;
-  const depositExceedsTotal = depositLocked ? false : monthlyWarnings.depositExceedsTotal;
+  const depositBelowMin = depositLocked || depositPaid ? false : monthlyWarnings.depositBelowMin;
+  const depositBelowPercent = depositLocked || depositPaid ? false : monthlyWarnings.depositBelowPercent;
+  const depositExceedsTotal = depositLocked || depositPaid ? false : monthlyWarnings.depositExceedsTotal;
   const pastDueDate = useInstallments ? scheduleValidation.pastDueDate : monthlyWarnings.pastDueDate;
   const belowMinPayment = useInstallments ? scheduleValidation.belowMinPayment : monthlyWarnings.belowMinPayment;
   const hasWarning = depositBelowMin || depositBelowPercent || depositExceedsTotal
@@ -649,7 +664,7 @@ function App() {
       email: patientEmail.trim(),
       totalPrice,
       paymentOption: submissionPaymentOption,
-      deposit: activePaymentOption === 'full' ? totalPrice : deposit,
+      deposit: depositPaid ? 0 : (activePaymentOption === 'full' ? totalPrice : deposit),
       monthlyPayment: activePaymentOption === 'full' || useInstallments ? 0 : monthlyPayment,
       months: activePaymentOption === 'full' ? 0 : (useInstallments ? normalizedInstallments.length : termMonths),
       payoffDate: submissionPayoffDate ? submissionPayoffDate.toISOString() : null,
@@ -658,12 +673,16 @@ function App() {
       originalPrice: originalPrice || null,
       isExtended,
       timestamp: new Date().toISOString(),
-      depositPercent: activePaymentOption !== 'full' && customDeposit === null && !depositLocked ? depositPercent : null,
-      customDeposit: activePaymentOption !== 'full' && customDeposit !== null && !depositLocked ? customDeposit : null,
+      depositPercent: activePaymentOption !== 'full' && customDeposit === null && !depositLocked && !depositPaid ? depositPercent : null,
+      customDeposit: activePaymentOption !== 'full' && customDeposit !== null && !depositLocked && !depositPaid ? customDeposit : null,
       ...(priceLocked && {
         lock: {
           maxPrice: lockQuery.maxPrice,
-          ...(lockQuery.depositOpen ? { depositOpen: true } : { deposit: lockQuery.deposit }),
+          ...(lockQuery.depositPaid
+            ? { depositPaid: true }
+            : lockQuery.depositOpen
+              ? { depositOpen: true }
+              : { deposit: lockQuery.deposit }),
           ...(lockQuery.exp ? { exp: lockQuery.exp } : {}),
           sig: lockQuery.sig,
         },
@@ -720,7 +739,7 @@ function App() {
     return <LockGate subtitle="Payment plan" message="Checking this link…" />;
   }
 
-  if (lockQuery.requested && lockStatus === 'invalid') {
+  if (lockQuery.requested && (lockStatus === 'invalid' || (lockStatus === 'locked' && lockView.mode === 'invalid'))) {
     return <LockGate subtitle="Payment plan" message={LOCK_PAGE_ERROR} alert />;
   }
 
@@ -736,6 +755,7 @@ function App() {
         totalPrice={totalPrice}
         isSlidingScale={effectiveSliding}
         installments={activePaymentOption === 'installment' ? customInstallments : null}
+        depositPaid={depositPaid}
       />
     );
   }
@@ -773,6 +793,14 @@ function App() {
       {/* Payment Option Selection */}
       {activePaymentOption === null && (
         <section className="section payment-option-section">
+          {depositPaid && (
+            <>
+              <PriceSection {...priceSectionProps} />
+              <div className="deposit-section deposit-locked">
+                <span className="label">Deposit already paid</span>
+              </div>
+            </>
+          )}
           <p className="payment-intro">
             Explore your payment options — nothing happens until you're ready, and we'll confirm everything with you first.
             <br /><br />
@@ -796,6 +824,11 @@ function App() {
       {activePaymentOption === 'full' && (
         <>
           <PriceSection {...priceSectionProps} />
+          {depositPaid && (
+            <div className="deposit-section deposit-locked">
+              <span className="label">Deposit already paid</span>
+            </div>
+          )}
 
           {/* Name & Email Form */}
           <section className="section">
@@ -856,6 +889,11 @@ function App() {
           <PriceSection {...priceSectionProps} />
 
           {/* Deposit Section */}
+          {depositPaid ? (
+            <div className="deposit-section deposit-locked">
+              <span className="label">Deposit already paid</span>
+            </div>
+          ) : (
           <div className={`deposit-section ${depositLocked ? 'deposit-locked' : ''}`}>
             <span className="label">Deposit</span>
             {depositLocked ? (
@@ -889,6 +927,7 @@ function App() {
               </div>
             )}
           </div>
+          )}
           {depositLocked && <p className="lock-note">Agreed with the office. This amount stays fixed.</p>}
 
           {!canUseCustomSchedule && (
@@ -923,15 +962,18 @@ function App() {
               scheduleValidation={scheduleValidation}
               onEvenSplit={handleEvenSplit}
               onBackToEqual={() => setScheduleMode('equal')}
+              depositPaid={depositPaid}
             />
           )}
 
           {/* Summary Cards */}
           <div className="summary-cards">
-            <div className="summary-card">
-              <span className="card-label">Deposit Today</span>
-              <span className="card-amount">{formatCurrency(deposit)}</span>
-            </div>
+            {!depositPaid && (
+              <div className="summary-card">
+                <span className="card-label">Deposit Today</span>
+                <span className="card-amount">{formatCurrency(deposit)}</span>
+              </div>
+            )}
             {useCustomSchedule ? (
               <div className="summary-card">
                 <span className="card-label">{customInstallments.length} Payments</span>
@@ -1011,7 +1053,13 @@ function App() {
             <div className="info-item">
               <strong>How It Works</strong>
               <p>
-                {useCustomSchedule
+                {depositPaid
+                  ? (useCustomSchedule
+                    ? `You'll get an invoice for each payment 15 days before the due date you picked.${payByDateText}`
+                    : useIntervalSchedule
+                    ? `Your first payment is due in about 30 days, then every ${intervalMonths} months after that. You'll get each invoice 15 days before it's due.${payByDateText}`
+                    : `Your first monthly invoice arrives in about 30 days, then one each month after that.${payByDateText}`)
+                  : useCustomSchedule
                   ? `When you submit, we'll email your deposit invoice. You'll get an invoice for each payment 15 days before the due date you picked.${payByDateText}`
                   : useIntervalSchedule
                   ? `When you submit, we'll email your deposit invoice. Your first payment is due in about 30 days, then every ${intervalMonths} months after that. You'll get each invoice 15 days before it's due.${payByDateText}`
@@ -1061,7 +1109,13 @@ function App() {
             <div className="ach-modal-icon">🧭</div>
             <h2>Explore your options</h2>
             <p className="ach-modal-message">
-              {depositLocked ? (
+              {depositPaid ? (
+                <>
+                  Your total is already set. Deposit already paid.
+                  <br /><br />
+                  Nothing is billed until you submit.
+                </>
+              ) : depositLocked ? (
                 <>
                   Your total and deposit are already set. You can still choose how to pay the rest.
                   <br /><br />
