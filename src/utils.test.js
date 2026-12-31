@@ -853,6 +853,106 @@ describe('locked price links', () => {
     expect(verifyLockSignature(parseLockQuery(addedDeposit.slice(addedDeposit.indexOf('?'))), LOCK_SECRET).ok).toBe(false)
   })
 
+  it('mints a deposit-already-paid link for the remaining balance', async () => {
+    const gate = gateLockedRequest({
+      action: 'signLock', maxPrice: 7316, depositPaid: true, extended: 'true',
+    }, LOCK_SECRET)
+    expect(gate.statusCode).toBe(200)
+    expect(gate.body.url).toContain('maxPrice=7316')
+    expect(gate.body.url).toContain('depositPaid=1')
+    expect(gate.body.url).toContain('lock=1')
+    expect(gate.body.url).toContain('extended=true')
+    expect(gate.body.url).not.toContain('deposit=')
+    expect(clientLockMessage({ maxPrice: 7316, depositPaid: true, exp: null })).toBe('v3|7316|paid|')
+    expect(clientLockMessage({ maxPrice: 7316, depositPaid: true, exp: null }))
+      .toBe(apiLockMessage({ maxPrice: 7316, depositPaid: true, exp: null }))
+
+    const query = parseLockQuery(gate.body.url.slice(gate.body.url.indexOf('?')))
+    expect(query.depositPaid).toBe(true)
+    expect(query.depositOpen).toBe(false)
+    expect(verifyLockSignature(query, LOCK_SECRET).ok).toBe(true)
+    expect(await signatureMatches(query, LOCK_SECRET)).toBe(true)
+    expect(describeLockState(query, true)).toMatchObject({
+      mode: 'locked',
+      total: 7316,
+      deposit: 0,
+      depositPaid: true,
+      priceEditable: false,
+      depositEditable: false,
+      showPayInFull: false,
+      showScheduleCards: true,
+    })
+    expect(getMaxMonths('true')).toBe(18)
+
+    const lock = { maxPrice: 7316, depositPaid: true, sig: query.sig }
+    expect(gateLockedRequest({
+      totalPrice: 7316,
+      deposit: 0,
+      paymentOption: 'plan',
+      months: 18,
+      monthlyPayment: 7316 / 18,
+      lock,
+    }, LOCK_SECRET)).toMatchObject({ type: 'continue', locked: true, depositPaid: true })
+    expect(gateLockedRequest({
+      totalPrice: 7316,
+      deposit: 0,
+      paymentOption: 'installment',
+      installments: [
+        { amount: 3658, dueDate: '2026-08-01' },
+        { amount: 3658, dueDate: '2026-10-01' },
+      ],
+      lock,
+    }, LOCK_SECRET).type).toBe('continue')
+    expect(gateLockedRequest({
+      totalPrice: 7316,
+      deposit: 500,
+      paymentOption: 'plan',
+      months: 6,
+      monthlyPayment: 1136,
+      lock,
+    }, LOCK_SECRET).reason).toBe('deposit')
+    expect(gateLockedRequest({
+      totalPrice: 7316,
+      deposit: 0,
+      paymentOption: 'full',
+      lock,
+    }, LOCK_SECRET).reason).toBe('pay-in-full')
+  })
+
+  it('rejects adding or removing depositPaid on a signed link', async () => {
+    const paid = gateLockedRequest({
+      action: 'signLock', maxPrice: 7316, depositPaid: true,
+    }, LOCK_SECRET)
+    const paidQuery = paid.body.url.slice(paid.body.url.indexOf('?'))
+    const stripped = paidQuery.replace('&depositPaid=1', '').replace('depositPaid=1&', '')
+    expect(verifyLockSignature(parseLockQuery(stripped), LOCK_SECRET).ok).toBe(false)
+    expect(await signatureMatches(parseLockQuery(stripped), LOCK_SECRET)).toBe(false)
+
+    const addedDeposit = `${paidQuery}&deposit=500`
+    expect(verifyLockSignature(parseLockQuery(addedDeposit), LOCK_SECRET).ok).toBe(false)
+    expect(describeLockState(parseLockQuery(addedDeposit), true).mode).toBe('invalid')
+
+    const open = gateLockedRequest({
+      action: 'signLock', maxPrice: 7316, depositOpen: true,
+    }, LOCK_SECRET)
+    const openWithPaid = `${open.body.url.slice(open.body.url.indexOf('?'))}&depositPaid=1`
+    expect(verifyLockSignature(parseLockQuery(openWithPaid), LOCK_SECRET).ok).toBe(false)
+
+    const fixedSig = signLock({ maxPrice: 7316, deposit: 500, exp: null }, LOCK_SECRET)
+    const fixedWithPaid = `?maxPrice=7316&deposit=500&lock=1&depositPaid=1&sig=${fixedSig}`
+    expect(verifyLockSignature(parseLockQuery(fixedWithPaid), LOCK_SECRET).ok).toBe(false)
+  })
+
+  it('still rejects a zero deposit outside deposit-already-paid mode', () => {
+    expect(() => signLock({ maxPrice: 7316, deposit: 0, exp: null }, LOCK_SECRET)).toThrow(/invalid deposit/)
+    expect(gateLockedRequest({
+      action: 'signLock', maxPrice: 7316, deposit: 0,
+    }, LOCK_SECRET).statusCode).toBe(400)
+    expect(gateLockedRequest({
+      action: 'signLock', maxPrice: 7316, depositPaid: true, depositOpen: true,
+    }, LOCK_SECRET).statusCode).toBe(400)
+  })
+
   it('answers verifyLock without treating it as a submission', () => {
     const sig = signLock({ maxPrice: 6000, deposit: 3000, exp: null }, LOCK_SECRET)
     expect(gateLockedRequest({

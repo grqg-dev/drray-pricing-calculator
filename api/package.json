@@ -6,7 +6,7 @@
   "scripts": {
     "build": "esbuild index.js --bundle --platform=node --target=node18 --outfile=dist/index.js",
     "package": "rm -rf dist && mkdir -p dist && npm run build && cd dist && zip -q -r function.zip index.js",
-    "test": "node --test test/front-desk-event.js test/pay-notify.js test/performance.js",
+    "test": "node --test test/front-desk-event.js test/pay-notify.js test/performance.js test/deposit-paid.js",
     "deploy": "npm run package && aws lambda update-function-code --function-name price-submission-handler --zip-file fileb://dist/function.zip",
     "deploy:staging": "npm run package && aws lambda update-function-code --function-name price-submission-handler-staging --zip-file fileb://dist/function.zip"
   },
